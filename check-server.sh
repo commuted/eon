@@ -51,7 +51,17 @@ if [ -z "$HOST" ] || [ -z "$KEY" ]; then
   exit 2
 fi
 
-SSH=(ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=10 "$HOST")
+# ONE connection, multiplexed: every later "${SSH[@]}" rides the master opened
+# in step 0 instead of doing its own TCP + key exchange. The script makes eight
+# remote calls; each separate handshake was a separate chance to fail, and on
+# 2026-12-26 one did -- the probe's connection timed out mid-run, came back
+# empty, and was reported as six unrelated nginx failures. If the master dies,
+# ssh falls back to a direct connection on its own.
+MUX="$(mktemp -d)"
+SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o ConnectTimeout=10
+          -o ServerAliveInterval=15 -o ControlPath="$MUX/ctl")
+SSH=(ssh "${SSH_OPTS[@]}" "$HOST")
+trap 'ssh "${SSH_OPTS[@]}" -O exit "$HOST" >/dev/null 2>&1; rm -rf "$MUX"' EXIT
 
 fails=0
 # Colour only when writing to a terminal, so piping to a file or a log stays clean.
@@ -62,14 +72,42 @@ bad()  { printf '  %sFAIL%s  %s\n' "$R" "$Z" "$1"; fails=$((fails + 1)); }
 warn() { printf '  %swarn%s  %s\n' "$Y" "$Z" "$1"; }
 head_() { printf '\n%s\n' "$1"; }
 
+# A remote query that returns NOTHING means the connection failed, not that
+# nginx is broken; parsing the empty output anyway produced a page of false
+# FAILs. Stop instead, saying what was lost and ssh's reason, and do not go on
+# to report results that were never measured.
+lost() {
+  bad "lost the connection to $HOST during the $1 -- the rest could not be checked:"
+  sed 's/^/          /' "$MUX/cmd.err"
+  echo; echo "$fails problem(s) found on $HOST (check INCOMPLETE)."
+  exit 1
+}
+
 # --- 0. reachable ----------------------------------------------------------
+# Three tries, 10 s apart, so a link that is still coming up is not reported as
+# a server that is down. ssh's own message is kept and printed: "Network is
+# unreachable" (this machine is offline) and "Connection timed out" (the server
+# or its firewall) are different problems, and both used to read the same.
+#
+# The master is started with -f and ALL its stdio redirected to files -- a
+# backgrounded ssh that inherits a $(...) pipe holds it open, and the command
+# substitution would never return.
 head_ "connection"
-if ! "${SSH[@]}" true 2>/dev/null; then
-  bad "cannot ssh to $HOST with $KEY"
+connected=0
+for attempt in 1 2 3; do
+  if ssh "${SSH_OPTS[@]}" -o ControlMaster=yes -fN "$HOST" \
+       </dev/null >/dev/null 2>"$MUX/err"; then
+    connected=1; break
+  fi
+  [ "$attempt" -lt 3 ] && sleep 10
+done
+if [ "$connected" = 0 ]; then
+  bad "cannot ssh to $HOST with $KEY (3 attempts):"
+  sed 's/^/          /' "$MUX/err"
   echo; echo "1 problem: the server is unreachable, so nothing else could be checked."
   exit 1
 fi
-ok "ssh to $HOST"
+ok "ssh to $HOST$([ "$attempt" -gt 1 ] && echo " (attempt $attempt)")"
 
 # --- 1..2. nginx state, and what it loads ----------------------------------
 remote=$("${SSH[@]}" '
@@ -79,7 +117,8 @@ remote=$("${SSH[@]}" '
   echo "TESTERR<<EOT"; sudo nginx -t 2>&1 | grep -E "emerg|\[error\]" ; echo "EOT"
   echo "LOADED<<EOT"; sudo nginx -T 2>/dev/null | sed -n "s/^# configuration file \(.*\):$/\1/p"; echo "EOT"
   echo "CONFD<<EOT"; ls -1 /etc/nginx/conf.d/ 2>/dev/null; echo "EOT"
-' 2>/dev/null)
+' 2>"$MUX/cmd.err")
+[[ -n $remote ]] || lost "nginx state query"
 
 section() { awk -v k="$1" '$0==k"<<EOT"{f=1;next} $0=="EOT"{f=0} f' <<<"$remote"; }
 
@@ -208,7 +247,8 @@ probe=$("${SSH[@]}" '
   echo "CSSREF $(curl -s $R $B/ | grep -o "href=\"/style[^\"]*\"" | head -1 | sed "s/href=.//; s/.$//")"
   echo "EXAMPLE $(curl -sI $R $B/record/examples/saccheri | head -1 | tr -d "\r" | awk "{print \$2}")"
   echo "MOVED $(curl -sI $R $B/record/cogito.ttl | head -1 | tr -d "\r" | awk "{print \$2}")"
-' 2>/dev/null)
+' 2>"$MUX/cmd.err")
+[[ -n $probe ]] || lost "dereferencing probe"
 
 while read -r _ path code; do
   [[ $code == 200 ]] && ok "$path -> 200" || bad "$path -> $code"
@@ -234,6 +274,8 @@ htmlcc=$(grep '^HTMLCC ' <<<"$probe" | cut -d' ' -f2-)
   && ok "HTML sends Cache-Control: $htmlcc" \
   || bad "HTML Cache-Control is '${htmlcc:-none}' — browsers may heuristically serve stale pages, which breaks the fingerprinted stylesheet"
 cssref=$(grep '^CSSREF ' <<<"$probe" | cut -d' ' -f2-)
+# An empty $cssref would probe the home page itself, get 200, and pass.
+[[ -n $cssref ]] || cssref="/(home page links to no stylesheet)"
 cssrefcode=$("${SSH[@]}" "curl -s --resolve epistemic-ontology.net:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://epistemic-ontology.net$cssref" 2>/dev/null)
 [[ $cssrefcode == 200 ]] \
   && ok "the stylesheet the page links to resolves ($cssref)" \

@@ -10,6 +10,20 @@ Documentation=https://github.com/commuted/eon
 [Service]
 Type=oneshot
 WorkingDirectory=%h/claude/eon
+
+# Wait for THIS machine to be online first, up to 2 minutes; if it is not, the
+# run is recorded as skipped, not failed. A laptop is usually asleep when the
+# daily run comes due, so Persistent= fires it the instant the machine wakes --
+# measured at ~50 ms after resume, while Wi-Fi was still disconnected -- or, on
+# one night, during suspend entry with the link already torn down. Every run
+# from 2026-12-25 to 12-28 but one "failed" exactly that way: `cannot ssh`,
+# with a server that was fine. An alarm that fires daily for nothing is how a
+# real one gets ignored.
+#
+# A user unit cannot order itself after the system's network-online.target, so
+# NetworkManager is asked directly. On a machine without it this passes and
+# the run proceeds as before.
+ExecCondition=/bin/sh -c 'command -v nm-online >/dev/null || exit 0; nm-online -q -t 120'
 ExecStart=/usr/bin/make --no-print-directory check-server
 
 # Best-effort desktop notification on failure. The journal is the record of
@@ -17,4 +31,9 @@ ExecStart=/usr/bin/make --no-print-directory check-server
 # result visible on a machine someone is sitting at, which is the whole reason
 # for scheduling it here rather than on the server. Guarded so a headless or
 # notify-send-less session degrades to silence rather than to a second failure.
-ExecStopPost=/bin/sh -c 'test "$EXIT_STATUS" = 0 || { command -v notify-send >/dev/null && notify-send -u critical "epistemic-ontology.net check FAILED" "run: make -C %h/claude/eon check-server"; } || true'
+#
+# Keyed on SERVICE_RESULT, not EXIT_STATUS: ExecStopPost also runs when the
+# ExecCondition above skips the run, and then EXIT_STATUS is EMPTY -- so the
+# old `test "$EXIT_STATUS" = 0` test announced every skip as a failure
+# (verified with a transient unit: result=exec-condition, exit status unset).
+ExecStopPost=/bin/sh -c 'case "$SERVICE_RESULT" in success|exec-condition) exit 0 ;; esac; command -v notify-send >/dev/null && notify-send -u critical "epistemic-ontology.net check FAILED" "run: make -C %h/claude/eon check-server"; true'

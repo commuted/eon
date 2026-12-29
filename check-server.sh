@@ -101,14 +101,25 @@ fi
 # failure, which reads as "unreachable", not as "expired". certbot renews at 30
 # days remaining, so a 21-day threshold fires only once renewal has genuinely
 # stopped working.
-section "certificate"
+#
+# Coverage is checked too, not just expiry: for a name the certificate lacks,
+# nginx still completes the handshake with the one certificate it has, so an
+# expiry-only check reports that name as "valid". That is exactly the state
+# openpgpkey. is in between its DNS record going live and the certbot expand.
+head_ "certificate"
 CERT_WARN_DAYS=21
 for host in epistemic-ontology.net www.epistemic-ontology.net \
-            epistemic-ontology.org www.epistemic-ontology.org; do
-  notafter=$(echo | openssl s_client -servername "$host" -connect "$host:443" \
-               2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+            epistemic-ontology.org www.epistemic-ontology.org \
+            openpgpkey.epistemic-ontology.net; do
+  pem=$(echo | openssl s_client -servername "$host" -connect "$host:443" 2>/dev/null \
+          | openssl x509 2>/dev/null)
+  notafter=$(openssl x509 -noout -enddate <<<"$pem" 2>/dev/null | cut -d= -f2)
   if [ -z "$notafter" ]; then
-    bad "$host: no certificate readable (TLS handshake failed)"; continue
+    bad "$host: no certificate readable (TLS handshake failed, or the name does not resolve)"; continue
+  fi
+  if ! openssl x509 -noout -checkhost "$host" <<<"$pem" 2>/dev/null | grep -q 'does match'; then
+    bad "$host: the certificate served does NOT cover this name -- expand it (README: OpenPGP keys)"
+    continue
   fi
   left=$(( ( $(date -d "$notafter" +%s) - $(date +%s) ) / 86400 ))
   if   [ "$left" -lt 0 ]; then
@@ -231,6 +242,45 @@ cssrefcode=$("${SSH[@]}" "curl -s --resolve epistemic-ontology.net:443:127.0.0.1
   && ok "example IRIs dereference" || bad "bare example IRI did not 303"
 [[ $(grep '^MOVED ' <<<"$probe" | awk '{print $2}') == 301 ]] \
   && ok "moved files still redirect" || bad "the /record/cogito.ttl compatibility redirect is gone"
+
+# --- 6. OpenPGP Web Key Directory -------------------------------------------
+# From HERE, over the public network, exactly as a mail client does it -- so
+# this exercises DNS, the certificate and the served bytes together. Every key
+# in site/ must be served, byte-identical, by both methods.
+head_ "web key directory"
+WKD_HU="$REPO/site/.well-known/openpgpkey/epistemic-ontology.net/hu"
+if compgen -G "$WKD_HU/*" >/dev/null; then
+  declare -A WKD_BASE=(
+    [direct]=https://epistemic-ontology.net/.well-known/openpgpkey
+    [advanced]=https://openpgpkey.epistemic-ontology.net/.well-known/openpgpkey/epistemic-ontology.net
+  )
+  methods=(direct)
+  if [[ -z $(dig +short openpgpkey.epistemic-ontology.net 2>/dev/null) ]]; then
+    warn "openpgpkey.epistemic-ontology.net does not resolve -- clients use the direct method only"
+  else
+    methods+=(advanced)
+  fi
+  got=$(mktemp)
+  for m in "${methods[@]}"; do
+    res=$(curl -s -o /dev/null -w '%{http_code}' "${WKD_BASE[$m]}/policy")
+    [[ $res == 200 ]] && ok "$m: policy -> 200" \
+      || bad "$m: policy -> $res$([[ $m == advanced ]] && echo ' (000 = TLS failure; clients will NOT fall back to direct)')"
+    for f in "$WKD_HU"/*; do
+      h=$(basename "$f")
+      res=$(curl -s -o "$got" -w '%{http_code} %{content_type}' "${WKD_BASE[$m]}/hu/$h")
+      if [[ $res == "200 application/octet-stream" ]] && cmp -s "$f" "$got"; then
+        ok "$m: hu/$h served, identical to site/"
+      elif [[ $res == 200* ]]; then
+        bad "$m: hu/$h -> $res, but the bytes differ from site/ (deploy is behind?)"
+      else
+        bad "$m: hu/$h -> $res"
+      fi
+    done
+  done
+  rm -f "$got"
+else
+  warn "no keys in site/.well-known -- nothing to check (./wkd-key.sh, then make build)"
+fi
 
 # --- summary ---------------------------------------------------------------
 echo

@@ -36,6 +36,7 @@ eon/
 │
 ├── templates/                # base layout + one template per page kind
 ├── static/                   # style.css, logo, favicons — copied verbatim
+│   └── .well-known/openpgpkey/   # published OpenPGP keys (WKD), from wkd-key.sh
 ├── ontology-dist/            # staged serializations (the RDF that is served)
 │   ├── record/{record-ontology.ttl,examples/*.ttl}
 │   ├── arith/arith.ttl
@@ -45,7 +46,8 @@ eon/
 ├── nginx/epistemic-ontology.net.conf
 ├── stage-record.sh           # record + arith + examples: copy (born permanent)
 ├── migrate.sh                # record-harm: rewrite example.org, then copy
-└── make-icons.sh             # regenerate favicons from logo.png
+├── make-icons.sh             # regenerate favicons from logo.png
+└── wkd-key.sh                # export a public key into the Web Key Directory
 ```
 
 `site/` is committed so the exact served bytes are reviewable in git history and
@@ -195,13 +197,18 @@ sudo ln -s /etc/nginx/sites-available/epistemic-ontology.net /etc/nginx/sites-en
 sudo nginx -t && sudo systemctl reload nginx
 
 # 2. TLS — the cert MUST cover every name in server_name, or .org / www
-#    visitors get a certificate-mismatch error.
-sudo certbot --nginx \
+#    visitors get a certificate-mismatch error. certonly, so certbot does not
+#    rewrite the config (see "OpenPGP keys (WKD)" below for why that matters).
+sudo certbot certonly --nginx --cert-name epistemic-ontology.net \
   -d epistemic-ontology.net -d www.epistemic-ontology.net \
-  -d epistemic-ontology.org -d www.epistemic-ontology.org
+  -d epistemic-ontology.org -d www.epistemic-ontology.org \
+  -d openpgpkey.epistemic-ontology.net \
+  --deploy-hook 'systemctl reload nginx'
 ```
 
-DNS: point `A`/`AAAA` records for all four names at the server. The canonical
+DNS: point `A`/`AAAA` records for all four names at the server, plus
+`openpgpkey.epistemic-ontology.net` as a CNAME to the apex (see "OpenPGP keys
+(WKD)" — it has an ordering constraint). The canonical
 host is the apex `https://epistemic-ontology.net`; HTTP (and the bare IP) and the
 other three names all `301`-redirect to it. The namespace IRIs minted at
 `www.epistemic-ontology.net` therefore resolve via one permanent `301` to the
@@ -213,6 +220,72 @@ apex, then the `303` content negotiation.
 curl -sI -H "Accept: text/turtle" https://epistemic-ontology.net/record   # 303 → .ttl
 curl -sI https://epistemic-ontology.net/record/examples/saccheri          # 303 → .ttl
 curl -s  https://epistemic-ontology.net/feed.xml | head -5                # Atom
+```
+
+## OpenPGP keys (WKD)
+
+The site publishes the public keys of its mail addresses as a
+[Web Key Directory](https://datatracker.ietf.org/doc/draft-koch-openpgp-webkey-service/),
+so a mail client can find the key for `someone@epistemic-ontology.net` from the
+address alone (`gpg --locate-keys`, Thunderbird, Proton, …). Both URL forms are
+served, from one tree under `static/.well-known/openpgpkey/`:
+
+| Method | URL | Needs |
+|---|---|---|
+| advanced (tried first) | `https://openpgpkey.epistemic-ontology.net/.well-known/openpgpkey/epistemic-ontology.net/hu/<hash>` | DNS record + name on the certificate |
+| direct (fallback) | `https://epistemic-ontology.net/.well-known/openpgpkey/hu/<hash>` | nothing beyond a deploy |
+
+**Adding or refreshing a key.** The addresses are hosted at Proton, which holds
+the secret keys, so the public key comes from Proton (Settings → Encryption and
+keys → export the public key):
+
+```bash
+gpg --import publickey.commuted@epistemic-ontology.net-*.asc
+./wkd-key.sh commuted@epistemic-ontology.net     # writes static/.well-known/...
+make build && git add static/.well-known site/.well-known && git commit
+make release
+```
+
+Repeat whenever Proton creates or rotates a key: the published file is a copy,
+and nothing updates it automatically. To stop publishing a key, delete it from
+the local keyring and re-run, or `git rm` the `hu/` file for a retired address.
+
+**First-time setup of the advanced method — in this order.** Once
+`openpgpkey.` resolves, spec-following clients use it *exclusively* and never
+fall back to the direct method, so a name that resolves but fails TLS makes the
+key unfindable. Doing it in this order means it is never in that state while a
+key is published:
+
+1. **DNS** (Route 53, zone `epistemic-ontology.net`): add
+   `openpgpkey.epistemic-ontology.net  CNAME  epistemic-ontology.net`, TTL 300.
+   Wait until `dig +short openpgpkey.epistemic-ontology.net` answers.
+2. **Certificate**, on the server — expand the existing lineage. Every current
+   name must be listed again; a name left off is *removed* from the cert:
+
+   ```bash
+   sudo certbot certonly --nginx --cert-name epistemic-ontology.net \
+     -d epistemic-ontology.net -d www.epistemic-ontology.net \
+     -d epistemic-ontology.org -d www.epistemic-ontology.org \
+     -d openpgpkey.epistemic-ontology.net \
+     --deploy-hook 'systemctl reload nginx'
+   sudo grep -E '^(installer|renew_hook)' /etc/letsencrypt/renewal/epistemic-ontology.net.conf
+   sudo certbot renew --dry-run
+   ```
+
+   `certonly`, not plain `--nginx`: the latter also *installs*, editing the
+   `conf.d` file in place, which then no longer matches this repo. The
+   `--deploy-hook` is saved into the renewal config and is what reloads nginx
+   after each renewal; the `grep` should show `renew_hook = systemctl reload nginx`.
+   (`--nginx` here is only the challenge method — it is what the existing
+   lineage already uses.)
+3. **Deploy**: `make release`. `server/install.sh` then fetches a key through
+   `openpgpkey.` *without* `-k`, so it fails loudly if step 2 was missed.
+
+Check from anywhere:
+
+```bash
+gpg --auto-key-locate clear,nodefault,wkd --locate-keys commuted@epistemic-ontology.net
+make check-server        # covers DNS, certificate coverage and both methods
 ```
 
 ## What `make check-server` checks
@@ -228,6 +301,11 @@ time — nothing was asking it.
 - **exactly one** site config is loaded, and nothing else sits in `conf.d`
 - the live config is **byte-identical** to `nginx/` in this repo
 - the served tree matches `site/`, file for file and size for size
+- every name's certificate is valid for 21+ days **and actually covers that
+  name** (nginx answers an uncovered name with the apex cert, which an
+  expiry-only check reports as fine)
+- every key in `site/.well-known` is served, byte-identical, by both WKD
+  methods — fetched over the public network, as a mail client would
 - the namespace IRIs still `303` to Turtle, with `Access-Control-Allow-Origin`
   and `Vary: Accept` on the redirect, `text/turtle; charset=utf-8` on the RDF,
   and the example IRIs and compatibility redirects intact

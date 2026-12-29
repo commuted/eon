@@ -97,6 +97,24 @@ becomes unspoofable immediately.
 
 ---
 
+### OpenPGP key discovery (WKD)
+
+Independent of the mail decision above: the site publishes the addresses'
+public keys as a Web Key Directory, and the preferred ("advanced") lookup goes
+to a dedicated host.
+
+| Name | Type | TTL | Value |
+|---|---|---|---|
+| `openpgpkey.epistemic-ontology.net` | CNAME | 300 | `epistemic-ontology.net` |
+
+**Do not add this before the certificate can be expanded to cover it.** Once
+the name resolves, clients stop using the fallback URL on the apex, so a name
+that resolves to a certificate without it on makes the keys unfindable. The
+full sequence (DNS, then `certbot … -d openpgpkey.epistemic-ontology.net`, then
+deploy) is in the top-level README, "OpenPGP keys (WKD)".
+
+---
+
 ## rhymeswith.net — two defects in a working setup
 
 This domain already receives mail through Proton, and the receiving half is

@@ -174,6 +174,21 @@ if [ "$DRY" = 0 ]; then
   ctype=$(curl -sI "${R[@]}" "$B/record/record-ontology.ttl" | tr -d '\r' | grep -i '^content-type' | cut -d' ' -f2-)
   check "Turtle content-type" "text/turtle; charset=utf-8" "$ctype"
 
+  # WKD, both methods, for the first published key. The advanced probe is made
+  # WITHOUT -k: it is also the check that the certificate covers openpgpkey.,
+  # whose absence makes the key unfindable (see the nginx config).
+  wkd=$(find "$CHECKOUT/site/.well-known/openpgpkey/epistemic-ontology.net/hu" -type f -printf '%f\n' 2>/dev/null | head -1)
+  if [ -n "$wkd" ]; then
+    K=openpgpkey.epistemic-ontology.net
+    wkdget() { curl -s "$@" -o /dev/null -w '%{http_code} %{content_type}'; }
+    check "WKD advanced (cert + key)" "200 application/octet-stream" \
+      "$(wkdget --resolve $K:443:127.0.0.1 "https://$K/.well-known/openpgpkey/epistemic-ontology.net/hu/$wkd")"
+    check "WKD advanced policy" "200 application/octet-stream" \
+      "$(wkdget --resolve $K:443:127.0.0.1 "https://$K/.well-known/openpgpkey/epistemic-ontology.net/policy")"
+    check "WKD direct" "200 application/octet-stream" \
+      "$(wkdget "${R[@]}" "$B/.well-known/openpgpkey/hu/$wkd")"
+  fi
+
   if [ "$fails" -gt 0 ]; then
     die "$fails verification check(s) failed — the site is installed but not behaving"
   fi
